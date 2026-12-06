@@ -85,6 +85,9 @@ class FinalAnswerTool(Tool):
     description = "Provides a final answer to the given problem."
     inputs = {"answer": {"type": "any", "description": "The final answer to the problem"}}
     output_type = "any"
+    # The terminal answer tool is not a billed downstream read; never memoize it
+    # (its arguments may also carry images or mutable state references).
+    cacheable = False
 
     def forward(self, answer: Any) -> Any:
         return answer

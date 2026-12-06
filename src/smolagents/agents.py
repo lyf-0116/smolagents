@@ -78,6 +78,7 @@ from .monitoring import (
     TokenUsage,
 )
 from .remote_executors import BlaxelExecutor, DockerExecutor, E2BExecutor, ModalExecutor
+from .tool_cache import ToolCallCache
 from .tools import BaseTool, Tool, validate_tool_arguments
 from .utils import (
     AgentError,
@@ -289,6 +290,14 @@ class MultiStepAgent(ABC):
             - Take the final answer, the agent's memory, and the agent itself as arguments.
             - Return a boolean indicating whether the final answer is valid.
         return_full_result (`bool`, default `False`): Whether to return the full [`RunResult`] object or just the final answer output from the agent run.
+        call_cache (`ToolCallCache`, *optional*): Shared canonical cache and
+            deduplication coordinator for tool calls. When provided, every tool
+            used by the agent routes through it: identical calls within the same
+            namespace are served from cache (concurrent duplicates are coalesced),
+            write tools invalidate tagged read entries, and the same cache can be
+            shared with another agent (including the other agent type) that uses
+            the same tools. Use a distinct cache/namespace per task to isolate
+            customers and tasks.
     """
 
     def __init__(
@@ -309,6 +318,7 @@ class MultiStepAgent(ABC):
         final_answer_checks: list[Callable] | None = None,
         return_full_result: bool = False,
         logger: AgentLogger | None = None,
+        call_cache: ToolCallCache | None = None,
     ):
         self.agent_name = self.__class__.__name__
         self.model = model
@@ -338,6 +348,8 @@ class MultiStepAgent(ABC):
         self._setup_managed_agents(managed_agents)
         self._setup_tools(tools, add_base_tools)
         self._validate_tools_and_managed_agents(tools, managed_agents)
+        self.call_cache = call_cache
+        self._attach_call_cache(call_cache)
 
         self.task: str | None = None
         self.memory = AgentMemory(self.system_prompt)
@@ -365,6 +377,22 @@ class MultiStepAgent(ABC):
         if name is not None and not is_valid_name(name):
             raise ValueError(f"Agent name '{name}' must be a valid Python identifier and not a reserved keyword.")
         return name
+
+    def _attach_call_cache(self, call_cache: ToolCallCache | None) -> None:
+        """Attach the shared call cache to every Tool used by this agent."""
+        for tool in self.tools.values():
+            if isinstance(tool, Tool):
+                tool._smolagents_call_cache = call_cache
+
+    def bind_call_cache(self, call_cache: ToolCallCache | None) -> None:
+        """Switch the cache used by this agent (e.g. a fresh per-task namespace).
+
+        The same cache instance can be shared between a CodeAgent and a
+        ToolCallingAgent that share tool objects, so both execution paths use
+        identical canonical keys and one invalidation/clear store.
+        """
+        self.call_cache = call_cache
+        self._attach_call_cache(call_cache)
 
     def _setup_managed_agents(self, managed_agents: list | None = None) -> None:
         """Setup managed agents with proper logging."""
@@ -1238,6 +1266,7 @@ class ToolCallingAgent(MultiStepAgent):
         planning_interval: int | None = None,
         stream_outputs: bool = False,
         max_tool_threads: int | None = None,
+        call_cache: ToolCallCache | None = None,
         **kwargs,
     ):
         prompt_templates = prompt_templates or yaml.safe_load(
@@ -1248,6 +1277,7 @@ class ToolCallingAgent(MultiStepAgent):
             model=model,
             prompt_templates=prompt_templates,
             planning_interval=planning_interval,
+            call_cache=call_cache,
             **kwargs,
         )
         # Streaming setup
@@ -1394,11 +1424,13 @@ class ToolCallingAgent(MultiStepAgent):
             if tool_call_result_type in [AgentImage, AgentAudio]:
                 if tool_call_result_type == AgentImage:
                     observation_name = "image.png"
+                    artifact_observation = self._record_image_artifact(tool_call_result)
                 elif tool_call_result_type == AgentAudio:
                     observation_name = "audio.mp3"
+                    artifact_observation = None
                 # TODO: tool_call_result naming could allow for different names of same type
                 self.state[observation_name] = tool_call_result
-                observation = f"Stored '{observation_name}' in memory."
+                observation = artifact_observation or f"Stored '{observation_name}' in memory."
             else:
                 observation = str(tool_call_result).strip()
             self.logger.log(
@@ -1442,6 +1474,22 @@ class ToolCallingAgent(MultiStepAgent):
         memory_step.observations = (
             memory_step.observations.rstrip("\n") if memory_step.observations else memory_step.observations
         )
+
+    def _record_image_artifact(self, image_result: AgentImage) -> str | None:
+        """Persist a tool-returned image through the content-addressed store.
+
+        Returns a truthful memory observation naming the stable artifact id and
+        whether the bytes were newly stored or reused. Returns ``None`` when no
+        artifact store is configured, preserving the legacy
+        ``Stored 'image.png' in memory.`` observation.
+        """
+        call_cache = getattr(self, "call_cache", None)
+        artifact_store = getattr(call_cache, "artifacts", None) if call_cache is not None else None
+        if artifact_store is None:
+            return None
+        artifact_ref = artifact_store.put_image(image_result)
+        self.state["image_artifact"] = artifact_ref.artifact_id
+        return artifact_ref.observation_line()
 
     def _substitute_state_variables(self, arguments: dict[str, str] | str) -> dict[str, Any] | str:
         """Replace string values in arguments with their corresponding state values if they exist."""
@@ -1540,6 +1588,7 @@ class CodeAgent(MultiStepAgent):
         stream_outputs: bool = False,
         use_structured_outputs_internally: bool = False,
         code_block_tags: str | tuple[str, str] | None = None,
+        call_cache: ToolCallCache | None = None,
         **kwargs,
     ):
         self.additional_authorized_imports = additional_authorized_imports if additional_authorized_imports else []
@@ -1570,6 +1619,7 @@ class CodeAgent(MultiStepAgent):
             model=model,
             prompt_templates=prompt_templates,
             planning_interval=planning_interval,
+            call_cache=call_cache,
             **kwargs,
         )
         self.stream_outputs = stream_outputs

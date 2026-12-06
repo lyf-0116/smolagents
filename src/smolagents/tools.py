@@ -134,6 +134,15 @@ class Tool(BaseTool):
     output_type: str
     output_schema: dict[str, Any] | None = None
 
+    # Call-cache policy used when a `ToolCallCache` is attached (via an agent's
+    # `call_cache` argument or `attach_call_cache`). The cache is opt-in and
+    # inactive when `_smolagents_call_cache` is unset.
+    cacheable: bool = True
+    cache_ttl: float | None = None
+    cache_tags: tuple[str, ...] = ()
+    is_write: bool = False
+    invalidate_tags: tuple[str, ...] = ()
+
     def __init__(self, *args, **kwargs):
         self.is_initialized = False
 
@@ -228,6 +237,27 @@ class Tool(BaseTool):
     def forward(self, *args, **kwargs):
         raise NotImplementedError("Write this method in your subclass of `Tool`.")
 
+    def cache_tags_for(self, arguments: dict[str, Any]) -> tuple[str, ...]:
+        """Tags to attach to a cached result for one concrete call.
+
+        Override in a tool to add resource-scoped tags, e.g.
+        ``(f"account:{arguments['customer_id']}", "accounts")``.
+        """
+        return tuple(self.cache_tags)
+
+    def cache_invalidation_tags(self, arguments: dict[str, Any]) -> tuple[str, ...]:
+        """Tags to invalidate after a successful mutating call.
+
+        Override in a write tool to purge the exact read caches it affects,
+        including dynamic resource tags built from the call arguments.
+        """
+        return tuple(self.invalidate_tags)
+
+    def attach_call_cache(self, call_cache: Any) -> "Tool":
+        """Attach a shared [`ToolCallCache`][smolagents.ToolCallCache] to this tool."""
+        self._smolagents_call_cache = call_cache
+        return self
+
     def __call__(self, *args, sanitize_inputs_outputs: bool = False, **kwargs):
         if not self.is_initialized:
             self.setup()
@@ -243,7 +273,13 @@ class Tool(BaseTool):
 
         if sanitize_inputs_outputs:
             args, kwargs = handle_agent_input_types(*args, **kwargs)
-        outputs = self.forward(*args, **kwargs)
+
+        call_cache = getattr(self, "_smolagents_call_cache", None)
+        if call_cache is not None:
+            outputs = call_cache.invoke_tool(self, args, kwargs, lambda: self.forward(*args, **kwargs))
+        else:
+            outputs = self.forward(*args, **kwargs)
+
         if sanitize_inputs_outputs:
             outputs = handle_agent_output_types(outputs, self.output_type)
         return outputs
