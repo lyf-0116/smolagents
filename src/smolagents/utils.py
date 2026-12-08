@@ -265,6 +265,59 @@ def truncate_content(content: str, max_length: int = MAX_LENGTH_TRUNCATE_CONTENT
         )
 
 
+MAX_LENGTH_TASK_ARG_PREVIEW = 2000
+
+
+def summarize_additional_args(additional_args: dict, max_length: int = MAX_LENGTH_TASK_ARG_PREVIEW) -> str:
+    """Build a compact, bounded description of the variables passed to an agent run.
+
+    Only the variable names and the *types* of the values are inlined in the task prompt: the actual
+    objects are injected into the agent's state and accessed directly by name, so dumping their full
+    string representation (e.g. a several-thousand-line dataframe) into the prompt is unnecessary and
+    can blow up the context of a single handoff.
+
+    Scalar values are still inlined (truncated) so simple string arguments keep working as before.
+    """
+    entries = []
+    for name, value in additional_args.items():
+        type_name = type(value).__name__
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            entries.append(f"- {name} ({type_name}): {truncate_content(repr(value), max_length=200)}")
+        else:
+            entries.append(f"- {name}: a variable of type {type_name}, directly accessible under the name '{name}'")
+    description = "\n".join(entries)
+    return truncate_content(description, max_length=max_length)
+
+
+def build_run_summary(messages: list, max_messages: int, max_total_length: int) -> str:
+    """Render a bounded summary of an agent's work to hand back to its manager.
+
+    Each message is individually truncated and the number of messages is capped, so a managed agent
+    with a long history cannot produce an unbounded handoff payload. The most recent messages are
+    kept, since they carry the latest state of the work.
+    """
+    if max_messages is not None and len(messages) > max_messages:
+        messages = messages[-max_messages:]
+    rendered_parts = []
+    remaining_length = max_total_length
+    truncated = False
+    for message in messages:
+        separator_overhead = len("\n---")
+        if remaining_length <= separator_overhead:
+            truncated = True
+            break
+        rendered = truncate_content(
+            str(message), max_length=min(MAX_LENGTH_TRUNCATE_CONTENT, remaining_length - separator_overhead)
+        )
+        rendered_parts.append(f"\n{rendered}\n---")
+        remaining_length -= len(rendered) + separator_overhead
+    if truncated:
+        rendered_parts.append(
+            f"\n..._Summary truncated to stay below {max_total_length} characters, earlier steps omitted._"
+        )
+    return "".join(rendered_parts)
+
+
 class ImportFinder(ast.NodeVisitor):
     def __init__(self):
         self.packages = set()

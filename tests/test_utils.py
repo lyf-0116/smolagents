@@ -23,12 +23,15 @@ from IPython.core.interactiveshell import InteractiveShell
 from smolagents import Tool
 from smolagents.tools import tool
 from smolagents.utils import (
+    MAX_LENGTH_TASK_ARG_PREVIEW,
+    build_run_summary,
     create_agent_gradio_app_template,
     get_source,
     instance_to_source,
     is_valid_name,
     parse_code_blobs,
     parse_json_blob,
+    summarize_additional_args,
 )
 
 
@@ -552,3 +555,46 @@ def test_agent_gradio_app_template_excludes_class_keyword():
         ast.parse(result)
     except SyntaxError as e:
         pytest.fail(f"Generated app.py contains syntax error: {e}")
+
+
+def test_summarize_additional_args_inlines_scalars_but_not_bulk_objects():
+    class BulkTable:
+        pass
+
+    summary = summarize_additional_args({"instruction": "Remember this.", "table": BulkTable()})
+    # Scalars stay visible in the task prompt.
+    assert "Remember this." in summary
+    assert "instruction" in summary
+    # Bulk objects are described by name/type only, never serialized.
+    assert "BulkTable" in summary
+    assert "table" in summary
+
+
+def test_summarize_additional_args_is_bounded():
+    huge = {"row": ["x" * 100 for _ in range(100)]}
+    summary = summarize_additional_args({"huge_table": huge})
+    assert len(summary) <= MAX_LENGTH_TASK_ARG_PREVIEW
+    assert "huge_table" in summary
+    assert "dict" in summary
+
+
+def test_build_run_summary_caps_message_count_and_keeps_newest():
+    messages = [f"message number {idx}" for idx in range(20)]
+    summary = build_run_summary(messages, max_messages=3, max_total_length=10_000)
+    assert "message number 19" in summary
+    assert "message number 0" not in summary
+
+
+def test_build_run_summary_caps_total_length():
+    messages = ["z" * 500 for _ in range(20)]
+    summary = build_run_summary(messages, max_messages=20, max_total_length=300)
+    # The rendered messages themselves stay within the budget (marker overhead aside).
+    assert summary.count("z") <= 500
+    assert "truncated to stay below 300" in summary
+
+
+def test_build_run_summary_without_limits_renders_everything():
+    messages = ["one", "two", "three"]
+    summary = build_run_summary(messages, max_messages=None, max_total_length=10_000)
+    for message in messages:
+        assert message in summary

@@ -80,6 +80,7 @@ from .monitoring import (
 from .remote_executors import BlaxelExecutor, DockerExecutor, E2BExecutor, ModalExecutor
 from .tools import BaseTool, Tool, validate_tool_arguments
 from .utils import (
+    MAX_LENGTH_TRUNCATE_CONTENT,
     AgentError,
     AgentExecutionError,
     AgentGenerationError,
@@ -87,11 +88,13 @@ from .utils import (
     AgentParsingError,
     AgentToolCallError,
     AgentToolExecutionError,
+    build_run_summary,
     create_agent_gradio_app_template,
     extract_code_from_text,
     is_valid_name,
     make_init_file,
     parse_code_blobs,
+    summarize_additional_args,
     truncate_content,
 )
 
@@ -284,6 +287,9 @@ class MultiStepAgent(ABC):
         name (`str`, *optional*): Necessary for a managed agent only - the name by which this agent can be called.
         description (`str`, *optional*): Necessary for a managed agent only - the description of this agent.
         provide_run_summary (`bool`, *optional*): Whether to provide a run summary when called as a managed agent.
+        run_summary_max_messages (`int`, default `10`): Maximum number of memory messages included in the run
+            summary handed back to a manager agent when `provide_run_summary` is `True`.
+        run_summary_max_length (`int`, default `20000`): Maximum total length, in characters, of that run summary.
         final_answer_checks (`list[Callable]`, *optional*): List of validation functions to run before accepting a final answer.
             Each function should:
             - Take the final answer, the agent's memory, and the agent itself as arguments.
@@ -306,6 +312,8 @@ class MultiStepAgent(ABC):
         name: str | None = None,
         description: str | None = None,
         provide_run_summary: bool = False,
+        run_summary_max_messages: int = 10,
+        run_summary_max_length: int = MAX_LENGTH_TRUNCATE_CONTENT,
         final_answer_checks: list[Callable] | None = None,
         return_full_result: bool = False,
         logger: AgentLogger | None = None,
@@ -332,6 +340,8 @@ class MultiStepAgent(ABC):
         self.name = self._validate_name(name)
         self.description = description
         self.provide_run_summary = provide_run_summary
+        self.run_summary_max_messages = run_summary_max_messages
+        self.run_summary_max_length = run_summary_max_length
         self.final_answer_checks = final_answer_checks if final_answer_checks is not None else []
         self.return_full_result = return_full_result
         self.instructions = instructions
@@ -435,6 +445,21 @@ class MultiStepAgent(ABC):
         self.step_callbacks.register(ActionStep, self.monitor.update_metrics)
         self.step_callbacks.register(PlanningStep, self.monitor.update_metrics)
 
+    def _reset_state(self) -> None:
+        """Clear all session-scoped variables so a reused agent starts each run from a clean state.
+
+        A managed agent is a long-lived object called over several independent sessions. Its `state`
+        is injected into the code executor as the execution namespace, so both must be cleared together
+        on reset to prevent variables handed over by one session (a dataframe, a customer table, ...)
+        from leaking into the next one even though that session's conversation history is empty.
+        """
+        self.state = {}
+        executor = getattr(self, "python_executor", None)
+        if executor is not None and hasattr(executor, "state"):
+            # Local executor: drop every user variable while keeping the bookkeeping entries the
+            # executor re-initializes itself on each evaluation (`_print_outputs`, `_operations_count`).
+            executor.state = {"__name__": "__main__"}
+
     def run(
         self,
         task: str,
@@ -470,11 +495,21 @@ class MultiStepAgent(ABC):
         max_steps = max_steps or self.max_steps
         self.task = task
         self.interrupt_switch = False
+        if reset and self.name is not None:
+            # A managed agent instance is reused across independent sessions: its state (and the code
+            # executor's namespace) must start empty for each new run, otherwise variables handed over
+            # by a previous session (e.g. a dataframe) would silently remain available to the next one.
+            # Top-level agents keep their historical behaviour, so callers can pre-seed `state` before
+            # a run and continue a conversation with reset=False.
+            self._reset_state()
         if additional_args:
             self.state.update(additional_args)
-            self.task += f"""
-You have been provided with these additional arguments, that you can access directly using the keys as variables:
-{str(additional_args)}."""
+            self.task += (
+                "\nYou have been provided with these additional arguments, that you can access directly "
+                "using the keys as variables. Only their names and types are listed below; the actual "
+                "objects are available directly in your state under these names:\n"
+                + summarize_additional_args(additional_args)
+            )
 
         self.memory.system_prompt = SystemPromptStep(system_prompt=self.system_prompt)
         if reset:
@@ -885,9 +920,12 @@ You have been provided with these additional arguments, that you can access dire
         )
         if self.provide_run_summary:
             answer += "\n\nFor more detail, find below a summary of this agent's work:\n<summary_of_work>\n"
-            for message in self.write_memory_to_messages(summary_mode=True):
-                content = message.content
-                answer += "\n" + truncate_content(str(content)) + "\n---"
+            summary_messages = self.write_memory_to_messages(summary_mode=True)
+            answer += build_run_summary(
+                [str(message.content) for message in summary_messages],
+                max_messages=self.run_summary_max_messages,
+                max_total_length=self.run_summary_max_length,
+            )
             answer += "\n</summary_of_work>"
         return answer
 
@@ -1005,6 +1043,9 @@ You have been provided with these additional arguments, that you can access dire
             "planning_interval": self.planning_interval,
             "name": self.name,
             "description": self.description,
+            "provide_run_summary": self.provide_run_summary,
+            "run_summary_max_messages": self.run_summary_max_messages,
+            "run_summary_max_length": self.run_summary_max_length,
             "requirements": sorted(requirements),
         }
         return agent_dict
@@ -1055,6 +1096,9 @@ You have been provided with these additional arguments, that you can access dire
             "planning_interval": agent_dict.get("planning_interval"),
             "name": agent_dict.get("name"),
             "description": agent_dict.get("description"),
+            "provide_run_summary": agent_dict.get("provide_run_summary"),
+            "run_summary_max_messages": agent_dict.get("run_summary_max_messages"),
+            "run_summary_max_length": agent_dict.get("run_summary_max_length"),
         }
         # Filter out None values to use defaults from __init__
         agent_args = {k: v for k, v in agent_args.items() if v is not None}
@@ -1352,7 +1396,11 @@ class ToolCallingAgent(MultiStepAgent):
                     final_answer = output.output
                     got_final_answer = True
 
-                    # Manage state variables
+                    # Manage state variables. A top-level agent's final_answer may be the name of a
+                    # variable stored in its own state (e.g. an image saved under "image.png"): resolve
+                    # it to the underlying object. A report produced by a managed agent is returned via
+                    # its __call__ wrapper and never reaches this branch, so cross-session objects cannot
+                    # leak through it.
                     if isinstance(final_answer, str) and final_answer in self.state.keys():
                         final_answer = self.state[final_answer]
         yield ActionOutput(
@@ -1469,10 +1517,15 @@ class ToolCallingAgent(MultiStepAgent):
                 f"Unknown tool {tool_name}, should be one of: {', '.join(available_tools)}.", self.logger
             )
 
-        # Get the tool and substitute state variables in arguments
+        # Get the tool and substitute state variables in arguments.
+        # Substitution only applies to regular tools: a managed agent receives a fresh handoff, so
+        # resolving a string argument that merely matches a leftover state variable name would leak
+        # unrelated objects (e.g. a previous session's table) into another session's handoff. The
+        # final_answer tool's argument is the answer itself, which must also be passed through verbatim.
         tool = available_tools[tool_name]
-        arguments = self._substitute_state_variables(arguments)
         is_managed_agent = tool_name in self.managed_agents
+        if not is_managed_agent and tool_name != "final_answer":
+            arguments = self._substitute_state_variables(arguments)
 
         try:
             validate_tool_arguments(tool, arguments)

@@ -23,7 +23,7 @@ from contextlib import nullcontext as does_not_raise
 from dataclasses import dataclass
 from pathlib import Path
 from textwrap import dedent
-from typing import Optional
+from typing import Any, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -2568,6 +2568,205 @@ final_answer("Final report.")
         with manager_toolcalling_agent.logger.console.capture() as capture:
             manager_toolcalling_agent.visualize()
         assert "├──" in capture.get()
+
+    def test_managed_agent_state_does_not_leak_between_sessions(self):
+        """A reused managed agent must not keep a previous session's state in a new session."""
+
+        class FakeManagedModel(Model):
+            model_id = "fake_model"
+
+            def generate(self, messages, tools_to_call_from=None, stop_sequences=None):
+                # The model simply reports whatever customer table it can see in its state.
+                return ChatMessage(
+                    role=MessageRole.ASSISTANT,
+                    content="",
+                    tool_calls=[
+                        ChatMessageToolCall(
+                            id="call_0",
+                            type="function",
+                            function=ChatMessageToolCallFunction(
+                                name="final_answer",
+                                arguments={"answer": "done"},
+                            ),
+                        )
+                    ],
+                )
+
+        managed_agent = ToolCallingAgent(
+            tools=[],
+            model=FakeManagedModel(),
+            name="data_agent",
+            description="runs queries",
+        )
+
+        class BigTable:
+            def __init__(self, customer_id):
+                self.customer_id = customer_id
+
+        # Session A: hand over session A's table.
+        managed_agent.run("task A", additional_args={"customer_table": BigTable("customer_A")})
+        assert managed_agent.state["customer_table"].customer_id == "customer_A"
+
+        # Session B: empty conversation history and no new table must start from a clean state.
+        managed_agent.run("task B")
+        assert "customer_table" not in managed_agent.state
+        assert len(managed_agent.memory.steps) == 2  # only the fresh task + final answer step
+
+    def test_managed_agent_executor_namespace_is_reset_between_sessions(self):
+        """The code executor namespace of a reused CodeAgent must be cleared on each handoff."""
+
+        class OneShotCodeModel(Model):
+            model_id = "fake_model"
+
+            def generate(self, messages, stop_sequences=None, tools_to_call_from=None):
+                return ChatMessage(
+                    role=MessageRole.ASSISTANT,
+                    content="<code>\nfinal_answer('ok')\n</code>",
+                )
+
+        managed_agent = CodeAgent(
+            tools=[],
+            model=OneShotCodeModel(),
+            name="code_subagent",
+            description="runs code",
+        )
+        managed_agent.run("session A", additional_args={"session_table": {"id": "A"}})
+        assert "session_table" in managed_agent.python_executor.state
+
+        managed_agent.run("session B")
+        assert "session_table" not in managed_agent.python_executor.state
+
+    def test_two_successive_handoffs_to_same_agent_still_work(self):
+        """Two independent handoffs to the same managed agent both return their own report."""
+
+        class FakeManagedModel(Model):
+            model_id = "fake_model"
+
+            def generate(self, messages, tools_to_call_from=None, stop_sequences=None):
+                answer = "report_A" if "session A" in str(messages) else "report_B"
+                return ChatMessage(
+                    role=MessageRole.ASSISTANT,
+                    content="",
+                    tool_calls=[
+                        ChatMessageToolCall(
+                            id="call_0",
+                            type="function",
+                            function=ChatMessageToolCallFunction(
+                                name="final_answer",
+                                arguments={"answer": answer},
+                            ),
+                        )
+                    ],
+                )
+
+        managed_agent = ToolCallingAgent(
+            tools=[],
+            model=FakeManagedModel(),
+            name="report_agent",
+            description="writes reports",
+        )
+
+        report_a = managed_agent("session A task")
+        report_b = managed_agent("session B task")
+        assert "report_A" in report_a
+        assert "report_B" in report_b
+        assert "report_A" not in report_b
+
+    def test_large_additional_args_are_not_dumped_in_task_prompt(self):
+        """Only names/types of large objects are inlined in the task, not their full content."""
+
+        class OneShotCodeModel(Model):
+            model_id = "fake_model"
+
+            def generate(self, messages, stop_sequences=None, tools_to_call_from=None):
+                return ChatMessage(
+                    role=MessageRole.ASSISTANT,
+                    content="<code>\nfinal_answer('ok')\n</code>",
+                )
+
+        agent = CodeAgent(tools=[], model=OneShotCodeModel(), name="bulk_agent", description="handles bulk data")
+        large_table = {"row": ["x" * 100 for _ in range(200)]}
+        agent.run("compute", additional_args={"customer_table": large_table})
+
+        task_text = agent.memory.steps[0].task
+        assert "customer_table" in task_text
+        assert "dict" in task_text
+        # The full serialized table must not be embedded in the task prompt.
+        assert "x" * 100 not in task_text
+        # But the object must still be available as a real variable in the executor.
+        assert "customer_table" in agent.state and "customer_table" in agent.python_executor.state
+
+    def test_scalar_additional_args_still_appear_in_task_prompt(self):
+        """Small scalar arguments keep being inlined in the task prompt (backward compatibility)."""
+
+        class OneShotCodeModel(Model):
+            model_id = "fake_model"
+
+            def generate(self, messages, stop_sequences=None, tools_to_call_from=None):
+                return ChatMessage(
+                    role=MessageRole.ASSISTANT,
+                    content="<code>\nfinal_answer('ok')\n</code>",
+                )
+
+        agent = CodeAgent(tools=[], model=OneShotCodeModel())
+        agent.run("question", additional_args={"instruction": "Remember this."})
+        assert "Remember this" in agent.task
+
+    def test_managed_agent_arguments_are_not_resolved_as_state_variables(self):
+        """A handoff argument that matches a leftover state name must be passed through verbatim."""
+        sub_agent = CodeAgent(tools=[], model=MagicMock(), name="sub_agent", description="does work")
+        sub_agent.run = MagicMock(return_value="sub report")
+        manager = ToolCallingAgent(
+            tools=[], model=MagicMock(), managed_agents=[sub_agent], name="manager", description="the manager"
+        )
+        manager.state["table_name"] = {"leaked": "session_A_rows"}
+
+        manager.execute_tool_call("sub_agent", {"task": "session B task", "additional_args": {"ref": "table_name"}})
+        _, kwargs = sub_agent.run.call_args
+        assert kwargs["additional_args"] == {"ref": "table_name"}
+
+    def test_regular_tool_arguments_still_resolve_state_variables(self):
+        """The single-agent state-variable shortcut keeps working for regular tools."""
+
+        @tool
+        def echo_tool(text: Any) -> Any:
+            """Echoes the input.
+            Args:
+                text: The value to echo.
+            """
+            return text
+
+        agent = ToolCallingAgent(tools=[echo_tool], model=MagicMock())
+        agent.state["saved_text"] = "resolved value"
+        result = agent.execute_tool_call("echo_tool", {"text": "saved_text"})
+        assert result == "resolved value"
+
+    def test_run_summary_is_bounded_in_message_count_and_total_length(self):
+        """The run summary handed back to the manager must have a hard total budget."""
+
+        agent = CodeAgent(
+            tools=[],
+            model=MagicMock(),
+            name="summarized_agent",
+            description="summarizes",
+            provide_run_summary=True,
+            run_summary_max_messages=3,
+            run_summary_max_length=500,
+        )
+        agent.run = MagicMock(return_value="Final report.")
+        many_messages = [
+            ChatMessage(role=MessageRole.ASSISTANT, content=f"message number {idx} " + "y" * 200) for idx in range(20)
+        ]
+        agent.write_memory_to_messages = MagicMock(return_value=many_messages)
+
+        answer = agent("Some task")
+        assert "<summary_of_work>" in answer and "</summary_of_work>" in answer
+        summary_section = answer.split("<summary_of_work>")[1].split("</summary_of_work>")[0]
+        # The budget covers the rendered messages; only a single short truncation marker may exceed it.
+        assert len(summary_section) < 500 + 100
+        # Only the most recent messages are kept.
+        assert "message number 19" in summary_section
+        assert "message number 0" not in summary_section
 
 
 @pytest.fixture
